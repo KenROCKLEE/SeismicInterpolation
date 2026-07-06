@@ -977,3 +977,71 @@ class condition_U(nn.Module):
         t2 = self.model2(condition, t)
 
         return self.gama * t1 + (1 - self.gama) * t2
+
+
+class concat_U(nn.Module):
+    """Single-U-Net conditioning (the retrain architecture).
+
+    Instead of two full UNets (`condition_U`), run ONE UNetModel over the
+    channel-concatenation of [x_t, observed_traces, mask]:
+        observed_traces = gt * keep_mask   (1=known)
+        mask            = keep_mask        (1=known, 0=missing), broadcast over time
+    in_channels is therefore 3; out_channels is unchanged (2 with learn_sigma).
+    This ~halves the parameters/memory of the dual model.
+    """
+
+    def __init__(self,
+                 gama,
+                 data_size,
+                 in_channels,
+                 model_channels,
+                 out_channels,
+                 num_res_blocks,
+                 attention_resolutions,
+                 dropout=0,
+                 channel_mult=(1, 2, 4, 8),
+                 conv_resample=True,
+                 dims=3,
+                 num_classes=None,
+                 use_checkpoint=False,
+                 use_fp16=False,
+                 num_heads=1,
+                 num_head_channels=-1,
+                 num_heads_upsample=-1,
+                 use_scale_shift_norm=False,
+                 resblock_updown=False,
+                 use_new_attention_order=False,
+                 ):
+        super().__init__()
+        self.gama = gama  # kept for construction-signature parity; unused (single UNet)
+        self.model = UNetModel(
+            data_size,
+            in_channels,
+            model_channels,
+            out_channels,
+            num_res_blocks,
+            attention_resolutions,
+            dropout,
+            channel_mult,
+            conv_resample,
+            dims,
+            num_classes,
+            use_checkpoint,
+            use_fp16,
+            num_heads,
+            num_head_channels,
+            num_heads_upsample,
+            use_scale_shift_norm,
+            resblock_updown,
+            use_new_attention_order,
+        )
+
+    def convert_to_fp16(self):
+        """Convert the torso to float16 (mirrors condition_U's fp16 API)."""
+        self.model.convert_to_fp16()
+
+    def convert_to_fp32(self):
+        self.model.convert_to_fp32()
+
+    def forward(self, x, t, condition, mask):
+        return self.model(th.cat([x, condition, mask], dim=1), t)

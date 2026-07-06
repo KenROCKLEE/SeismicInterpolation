@@ -972,3 +972,68 @@ class condition_U(nn.Module):
         t2 = self.model2(condition, t, y, gt, )
 
         return self.gama * t1 + (1 - self.gama) * t2
+
+
+class concat_U(nn.Module):
+    """Single-U-Net conditioning — inference mirror of guided_diffusion.concat_U.
+
+    Runs ONE UNetModel over cat([x_t, observed(=gt*keep_mask), keep_mask], dim=1).
+    keep_mask = 1 on known traces (same convention as everywhere else).
+    """
+
+    def __init__(self,
+                 gama,
+                 data_size,
+                 in_channels,
+                 model_channels,
+                 out_channels,
+                 num_res_blocks,
+                 attention_resolutions,
+                 dropout=0,
+                 channel_mult=(1, 2, 4, 8),
+                 conv_resample=True,
+                 dims=3,
+                 num_classes=None,
+                 use_checkpoint=False,
+                 use_fp16=False,
+                 num_heads=1,
+                 num_head_channels=-1,
+                 num_heads_upsample=-1,
+                 use_scale_shift_norm=False,
+                 resblock_updown=False,
+                 use_new_attention_order=False,
+                 conf=None,
+                 ):
+        super().__init__()
+        self.gama = gama  # unused (single UNet); kept for construction parity
+        self.model = UNetModel(
+            data_size,
+            in_channels,
+            model_channels,
+            out_channels,
+            num_res_blocks,
+            attention_resolutions,
+            dropout,
+            channel_mult,
+            conv_resample,
+            dims,
+            num_classes,
+            use_checkpoint,
+            use_fp16,
+            num_heads,
+            num_head_channels,
+            num_heads_upsample,
+            use_scale_shift_norm,
+            resblock_updown,
+            use_new_attention_order,
+            conf,
+        )
+
+    def convert_to_fp16(self):
+        self.model.convert_to_fp16()
+
+    def convert_to_fp32(self):
+        self.model.convert_to_fp32()
+
+    def forward(self, x, t, condition, mask=None, y=None, gt=None, **kwargs):
+        return self.model(th.cat([x, condition, mask], dim=1), t, y, gt)

@@ -3,7 +3,7 @@ import inspect
 
 from . import gaussian_diffusion as gd
 from .respace import SpacedDiffusion, space_timesteps
-from .unet import SuperResModel, UNetModel, EncoderUNetModel, condition_U
+from .unet import SuperResModel, UNetModel, EncoderUNetModel, condition_U, concat_U
 
 NUM_CLASSES = 1000
 
@@ -62,6 +62,8 @@ def model_and_diffusion_defaults():
         resblock_updown=True,
         use_fp16=False,
         use_new_attention_order=False,
+        single_unet=False,      # False = dual condition_U (old); True = concat_U (single)
+        min_snr_gamma=0.0,      # 0.0 = off; >0 enables min-SNR-gamma loss weighting
     )
     res.update(diffusion_defaults())
     return res
@@ -98,6 +100,8 @@ def create_model_and_diffusion(
         resblock_updown,
         use_fp16,
         use_new_attention_order,
+        single_unet=False,
+        min_snr_gamma=0.0,
 ):
     model = create_model(
         gama,
@@ -117,6 +121,7 @@ def create_model_and_diffusion(
         resblock_updown=resblock_updown,
         use_fp16=use_fp16,
         use_new_attention_order=use_new_attention_order,
+        single_unet=single_unet,
     )
     diffusion = create_gaussian_diffusion(
         steps=diffusion_steps,
@@ -127,6 +132,7 @@ def create_model_and_diffusion(
         rescale_timesteps=rescale_timesteps,
         rescale_learned_sigmas=rescale_learned_sigmas,
         timestep_respacing=timestep_respacing,
+        min_snr_gamma=min_snr_gamma,
     )
     return model, diffusion
 
@@ -149,6 +155,7 @@ def create_model(
         resblock_updown=False,
         use_fp16=False,
         use_new_attention_order=False,
+        single_unet=False,
 ):
     if channel_mult == "":
         if data_size == 512:
@@ -168,10 +175,13 @@ def create_model(
     for res in attention_resolutions.split(","):
         attention_ds.append(data_size // int(res))
 
-    return condition_U(
+    # single_unet: ONE UNet over concat([x_t, observed, mask]) -> in_channels=3.
+    # dual (default): two UNets (condition_U), each in_channels=1.
+    model_cls = concat_U if single_unet else condition_U
+    return model_cls(
         gama=gama,
         data_size=data_size,
-        in_channels=1,
+        in_channels=(3 if single_unet else 1),
         model_channels=num_channels,
         out_channels=(1 if not learn_sigma else 2),
         num_res_blocks=num_res_blocks,
@@ -400,6 +410,7 @@ def create_gaussian_diffusion(
         rescale_timesteps=False,
         rescale_learned_sigmas=False,
         timestep_respacing="",
+        min_snr_gamma=0.0,
 ):
     betas = gd.get_named_beta_schedule(noise_schedule, steps)
     if use_kl:
@@ -427,6 +438,7 @@ def create_gaussian_diffusion(
         ),
         loss_type=loss_type,
         rescale_timesteps=rescale_timesteps,
+        min_snr_gamma=min_snr_gamma,
     )
 
 

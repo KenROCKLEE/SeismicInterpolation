@@ -39,6 +39,9 @@ class TrainLoop:
             schedule_sampler=None,
             weight_decay=0.0,
             lr_anneal_steps=0,
+            lr_warmup_steps=0,
+            use_bnb=False,
+            single_unet=False,
     ):
         self.model = model
         self.diffusion = diffusion
@@ -59,6 +62,9 @@ class TrainLoop:
         self.schedule_sampler = schedule_sampler or UniformSampler(diffusion)
         self.weight_decay = weight_decay
         self.lr_anneal_steps = lr_anneal_steps
+        self.lr_warmup_steps = lr_warmup_steps
+        self.use_bnb = use_bnb
+        self.single_unet = single_unet
 
         self.step = 0
         self.resume_step = 0
@@ -73,9 +79,28 @@ class TrainLoop:
             fp16_scale_growth=fp16_scale_growth,
         )
 
-        self.opt = AdamW(
-            self.mp_trainer.master_params, lr=self.lr, weight_decay=self.weight_decay
-        )
+        if self.use_bnb:
+            try:
+                import bitsandbytes as bnb
+            except Exception as e:
+                # Covers "not installed" AND "installed but broken build" (wrong CUDA
+                # binary / triton mismatch). 8-bit Adam is optional — fall back to
+                # plain AdamW by rerunning with --use_bnb False.
+                raise ImportError(
+                    f"--use_bnb True: could not import bitsandbytes "
+                    f"({type(e).__name__}: {e}). It is either not installed or the "
+                    f"installed build is incompatible with this torch/CUDA/triton. "
+                    f"Either `pip install \"bitsandbytes==0.43.1\"` (matching cu118), "
+                    f"or just rerun with --use_bnb False (plain AdamW)."
+                ) from e
+            self.opt = bnb.optim.AdamW8bit(
+                self.mp_trainer.master_params, lr=self.lr, weight_decay=self.weight_decay
+            )
+            logger.log("optimizer: bitsandbytes AdamW8bit (8-bit)")
+        else:
+            self.opt = AdamW(
+                self.mp_trainer.master_params, lr=self.lr, weight_decay=self.weight_decay
+            )
         if self.resume_step:
             self._load_optimizer_state()
             # Model was resumed, either due to a restart or a checkpoint
@@ -149,7 +174,18 @@ class TrainLoop:
             state_dict = dist_util.load_state_dict(
                 opt_checkpoint, map_location=dist_util.dev()
             )
-            self.opt.load_state_dict(state_dict)
+            try:
+                self.opt.load_state_dict(state_dict)
+            except (ValueError, KeyError, RuntimeError) as e:
+                # Optimizer state is NOT compatible across an AdamW <-> 8-bit Adam
+                # swap (--use_bnb). Skip it cleanly: model + EMA weights are already
+                # resumed above; we just start the optimizer moments fresh.
+                logger.log(
+                    f"WARNING: could not load optimizer state "
+                    f"({type(e).__name__}: {e}). This is expected when switching "
+                    f"AdamW <-> 8-bit Adam. Continuing with a FRESH optimizer "
+                    f"(model & EMA weights are still resumed)."
+                )
 
     def _install_sigint_handler(self):
         # Graceful Ctrl+C: first interrupt finishes the current step, saves a
@@ -201,6 +237,14 @@ class TrainLoop:
                     mask[n, 0, :, :, 0] = (torch.rand(D, H) > frac).float()
             mask_batch = batch_c * mask
             logger.logkv_mean("miss_frac", float((1.0 - mask).mean()))
+
+            if self.single_unet:
+                # concat_U also needs the keep-mask as an input channel. Expand it
+                # over the time axis to (N,1,D,H,W) and route it via model_kwargs;
+                # forward_backward slices [i:i+mb] and moves it to the device, and
+                # training_losses forwards **model_kwargs into concat_U.forward.
+                cond = dict(cond)
+                cond["mask"] = mask.expand(N, 1, D, H, W).contiguous()
 
             self.run_step(batch, mask_batch, cond)
             if self.step % self.log_interval == 0:
@@ -270,9 +314,21 @@ class TrainLoop:
             update_ema(params, self.mp_trainer.master_params, rate=rate)
 
     def _anneal_lr(self):
+        step = self.step + self.resume_step
+        # Linear warmup over the first lr_warmup_steps, ramping lr/100 -> lr, then
+        # hand off to the existing anneal (a no-op when lr_anneal_steps=0).
+        # Resume-aware: a run resumed past the warmup window is already at full lr
+        # and won't re-warm. When lr_warmup_steps=0 the whole block is skipped, so
+        # the old recipe reproduces exactly.
+        if self.lr_warmup_steps and step < self.lr_warmup_steps:
+            warm = step / self.lr_warmup_steps            # 0 at step 0 -> lr/100
+            lr = self.lr * (0.01 + 0.99 * warm)
+            for param_group in self.opt.param_groups:
+                param_group["lr"] = lr
+            return
         if not self.lr_anneal_steps:
             return
-        frac_done = (self.step + self.resume_step) / self.lr_anneal_steps
+        frac_done = step / self.lr_anneal_steps
         lr = self.lr * (1 - frac_done)
         for param_group in self.opt.param_groups:
             param_group["lr"] = lr

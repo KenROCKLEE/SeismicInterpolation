@@ -124,11 +124,13 @@ class GaussianDiffusion:
         model_var_type,
         loss_type,
         rescale_timesteps=False,
+        min_snr_gamma=0.0,
     ):
         self.model_mean_type = model_mean_type
         self.model_var_type = model_var_type
         self.loss_type = loss_type
         self.rescale_timesteps = rescale_timesteps
+        self.min_snr_gamma = min_snr_gamma
 
         # Use float64 for accuracy.
         betas = np.array(betas, dtype=np.float64)
@@ -809,7 +811,20 @@ class GaussianDiffusion:
                 ModelMeanType.EPSILON: noise,
             }[self.model_mean_type]
             assert model_output.shape == target.shape == x_start.shape
-            terms["mse"] = mean_flat((target - model_output) ** 2)
+            if getattr(self, "min_snr_gamma", 0.0) and self.min_snr_gamma > 0:
+                # min-SNR-gamma weighting (Hang et al. 2023) on the epsilon-MSE
+                # term ONLY. Do NOT touch terms["vb"] or the KL branches.
+                assert self.model_mean_type == ModelMeanType.EPSILON, (
+                    "min_snr_gamma requires epsilon prediction "
+                    "(model_mean_type == EPSILON)"
+                )
+                alpha_bar = _extract_into_tensor(self.alphas_cumprod, t, x_start.shape)
+                snr = alpha_bar / (1.0 - alpha_bar)
+                w = th.clamp(snr, max=self.min_snr_gamma) / snr
+                terms["mse_raw"] = mean_flat((target - model_output) ** 2)
+                terms["mse"] = mean_flat(w * (target - model_output) ** 2)
+            else:
+                terms["mse"] = mean_flat((target - model_output) ** 2)
             if "vb" in terms:
                 terms["loss"] = terms["mse"] + terms["vb"]
             else:

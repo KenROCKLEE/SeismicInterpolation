@@ -33,10 +33,10 @@ ckpt_*/                   # fallback checkpoint snapshots (ckpt_165k, ...)
 # the tiny JSON metadata, which we KEEP (iso_meta.json, eval big-cube meta.json).
 SeisFusion/confs/_*.yml   # auto-generated temp configs (_bigcube.yml, _tmp_viz.yml)
 
-# --- rendered presentation (regenerate from presentation.md via Marp) --------
-presentation/presentation.pdf
+# --- rendered presentation (regenerate from the .md decks via Marp) ----------
+presentation/*.pdf
 # NOTE: presentation/figs/ and figs_builtin/ (PNGs) are KEPT on purpose so the
-# deck renders and the diagrams are visible. eval_viz/*.png are also kept.
+# decks render and the diagrams are visible. eval_viz/*.png are also kept.
 
 # --- python -----------------------------------------------------------------
 __pycache__/

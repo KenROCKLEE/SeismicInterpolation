@@ -43,16 +43,29 @@ def latest_ema():
     return "./mod3/iso/" + os.path.basename(fs[-1])
 
 
+def _b(s):
+    return str(s).lower() in ("true", "1", "yes", "y", "t")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--patch", default="patch_00000")
     ap.add_argument("--patterns", nargs="+", default=PATTERNS)
     ap.add_argument("--methods", nargs="+", default=list(METHODS))
-    ap.add_argument("--model", default=None, help="default: latest EMA")
+    ap.add_argument("--model", default=None, help="default: latest EMA in mod3/iso")
+    ap.add_argument("--single_unet", type=_b, nargs="?", const=True, default=False,
+                    help="evaluate a concat_U (single-UNet) checkpoint")
+    ap.add_argument("--num_channels", type=int, default=None,
+                    help="model width override (use 128 for the single_unet retrain)")
+    ap.add_argument("--tag", default="",
+                    help="suffix added to PNG/method names so single-run outputs "
+                         "don't overwrite the dual-baseline PNGs, e.g. --tag single128")
     args = ap.parse_args()
 
     model = args.model or latest_ema()
-    print(f"model: {model}   patch: {args.patch}\n")
+    ch = args.num_channels or (128 if args.single_unet else None)
+    arch = f"single_unet(concat_U) {ch}ch" if args.single_unet else "dual(condition_U)"
+    print(f"model: {model}   arch: {arch}   patch: {args.patch}   tag: {args.tag or '-'}\n")
 
     results = {}
     for method in args.methods:
@@ -61,6 +74,10 @@ def main():
             print(f"========== {pat}  {method}  (reconstruct {args.patch}) ==========", flush=True)
             base = yaml.safe_load(open(BASE_CONF))
             base["model_path"] = model
+            if args.single_unet:
+                base["single_unet"] = True
+            if ch:
+                base["num_channels"] = ch
             base["use_ddim"] = cfg["use_ddim"]
             base["timestep_respacing"] = cfg["respacing"]
             base["schedule_jump_params"] = dict(t_T=cfg["t_T"], n_sample=1,
@@ -71,12 +88,13 @@ def main():
             ev["max_len"] = 1
             yaml.safe_dump(base, open(TMP_CONF, "w"))
 
+            suffix = f"{method}_{args.tag}" if args.tag else method
             for f in glob.glob(os.path.join(LOG, "*.npy")):
                 os.remove(f)
             subprocess.run([sys.executable, "reconstruction.py", "--conf_path", "confs/_tmp_viz.yml"],
                            cwd=SEIS, check=True)
             out = subprocess.run([sys.executable, os.path.join(HERE, "plot3d.py"),
-                                  "--pattern", pat, "--patch", args.patch, "--suffix", method],
+                                  "--pattern", pat, "--patch", args.patch, "--suffix", suffix],
                                  capture_output=True, text=True)
             print(out.stdout.strip())
             if out.returncode != 0:
@@ -93,7 +111,9 @@ def main():
         for method in args.methods:
             r = results[(pat, method)]
             print(f"{pat:11s} {method:8s} {r[0]:8.2f} {r[1]:7.4f} {r[2]:10.1f} {r[3]:9.1f}")
-    print(f"\nPNGs in {os.path.join(ROOT, 'eval_viz')}/  named <pattern>_{args.patch}_<method>.png")
+    _sfx = f"_<method>_{args.tag}" if args.tag else "_<method>"
+    print(f"\nmodel: {model}  ({arch})")
+    print(f"PNGs in {os.path.join(ROOT, 'eval_viz')}/  named <pattern>_{args.patch}{_sfx}.png")
 
 
 if __name__ == "__main__":

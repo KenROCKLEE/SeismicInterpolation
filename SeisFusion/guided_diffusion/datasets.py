@@ -17,6 +17,7 @@ def load_data(
     deterministic=False,
     random_crop=False,
     random_flip=True,
+    augment=False,
 ):
     """
     For a dataset, create a generator over (images, kwargs) pairs.
@@ -54,6 +55,7 @@ def load_data(
         num_shards=MPI.COMM_WORLD.Get_size(),
         random_crop=random_crop,
         random_flip=random_flip,
+        augment=augment,
     )
     if deterministic:
         loader = DataLoader(
@@ -89,6 +91,7 @@ class ImageDataset(Dataset):
         num_shards=1,
         random_crop=False,
         random_flip=True,
+        augment=False,
     ):
         super().__init__()
         self.resolution = resolution
@@ -96,6 +99,7 @@ class ImageDataset(Dataset):
         self.local_classes = None if classes is None else classes[shard:][::num_shards]
         self.random_crop = random_crop
         self.random_flip = random_flip
+        self.augment = augment
 
     def __len__(self):
         return len(self.local_images)
@@ -105,11 +109,16 @@ class ImageDataset(Dataset):
         with bf.BlobFile(path, "rb") as f:
             arr = np.load(f)
         if self.random_flip and random.random() < 0.5:
-            arr = arr[:, ::-1]
+            arr = arr[:, ::-1]                       # crossline flip (existing)
+        if self.augment:
+            if random.random() < 0.5:
+                arr = arr[::-1, :, :]                # inline flip
+            if random.random() < 0.5:
+                arr = -arr                           # polarity (amplitude sign) flip
         zheng = np.max(arr)
         fu = np.min(arr)
         guiyi = max(zheng, -fu)
-        arr = arr.astype(np.float32)
+        arr = np.ascontiguousarray(arr, dtype=np.float32)   # flips make negative strides
 
         out_dict = {}
         if self.local_classes is not None:

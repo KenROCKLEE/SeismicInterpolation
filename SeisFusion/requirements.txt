@@ -6,3 +6,9 @@ Pillow==10.2.0
 PyYAML==6.0
 torch==2.1.2+cu118
 tqdm==4.65.0
+# Optional: 8-bit AdamW optimizer (--use_bnb True). NOT pinned — the right version
+# is stack-specific (must match your CUDA + triton). On a cu13 / triton-3.x env use
+# the latest: `pip install -U bitsandbytes`. If it won't import, just train with
+# --use_bnb False (plain AdamW). Left commented so a plain install never pulls a
+# mismatched build:
+# bitsandbytes

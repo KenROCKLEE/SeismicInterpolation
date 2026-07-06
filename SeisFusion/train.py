@@ -19,7 +19,7 @@ def main():
     args = create_argparser().parse_args()
 
     dist_util.setup_dist()
-    logger.configure("mod3/iso")
+    logger.configure(args.out_dir, log_suffix=args.log_suffix)
 
     logger.log("creating model and diffusion...")
     model, diffusion = create_model_and_diffusion(
@@ -34,6 +34,7 @@ def main():
         batch_size=args.batch_size,
         data_size=args.data_size,
         class_cond=args.class_cond,
+        augment=args.augment,
     )
 
     logger.log("training...")
@@ -53,6 +54,9 @@ def main():
         schedule_sampler=schedule_sampler,
         weight_decay=args.weight_decay,
         lr_anneal_steps=args.lr_anneal_steps,
+        lr_warmup_steps=args.lr_warmup_steps,
+        use_bnb=args.use_bnb,
+        single_unet=args.single_unet,
     ).run_loop()
 
 
@@ -71,6 +75,11 @@ def create_argparser():
         resume_checkpoint="",
         use_fp16=False,
         fp16_scale_growth=1e-3,
+        out_dir="mod3/iso",    # where checkpoints/logs are written (per-run to avoid clobber)
+        log_suffix="",         # appended to log.txt/progress.csv names (use on resume to keep old logs)
+        lr_warmup_steps=0,     # linear LR warmup over the first N steps (0 = off)
+        use_bnb=False,         # True -> bitsandbytes 8-bit AdamW optimizer
+        augment=False,         # True -> inline-flip + polarity-flip augmentation
     )
     defaults.update(model_and_diffusion_defaults())
     parser = argparse.ArgumentParser()

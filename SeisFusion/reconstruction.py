@@ -83,8 +83,13 @@ def main(conf: conf_mgt.Default_Conf):
     else:
         cond_fn = None
 
-    def model_fn(x, t,condition, y=None, gt=None, **kwargs):
+    def model_fn(x, t, condition, y=None, gt=None, gt_keep_mask=None, **kwargs):
         assert y is not None
+        if conf.single_unet:
+            # concat_U: condition is the observed traces (gt*keep, already masked in
+            # the eval set); route the keep-mask in as the 3rd input channel.
+            return model(x, t, condition, mask=gt_keep_mask,
+                         y=(y if conf.class_cond else None), gt=gt)
         return model(x, t,condition,  y if conf.class_cond else None, gt=gt)
 
     print("sampling...")
