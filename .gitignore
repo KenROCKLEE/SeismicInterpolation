@@ -61,3 +61,5 @@ Thumbs.db
 # --- misc logs --------------------------------------------------------------
 *.log
 progress.csv
+
+CLAUDE.md
