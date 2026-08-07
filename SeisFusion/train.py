@@ -57,6 +57,13 @@ def main():
         lr_warmup_steps=args.lr_warmup_steps,
         use_bnb=args.use_bnb,
         single_unet=args.single_unet,
+        cond_dropout=args.cond_dropout,
+        adapter_unet=args.adapter_unet,
+        freeze_backbone=args.freeze_backbone,
+        init_backbone=args.init_backbone,
+        tta=args.tta,
+        tta_keep_frac=args.tta_keep_frac,
+        tta_hold=args.tta_hold,
     ).run_loop()
 
 
@@ -80,6 +87,12 @@ def create_argparser():
         lr_warmup_steps=0,     # linear LR warmup over the first N steps (0 = off)
         use_bnb=False,         # True -> bitsandbytes 8-bit AdamW optimizer
         augment=False,         # True -> inline-flip + polarity-flip augmentation
+        cond_dropout=0.0,      # CFG: prob per sample of nulling the condition (0 = off)
+        freeze_backbone=False, # adapter_U de-risk: train condition encoder only (needs fp32)
+        init_backbone="",      # adapter_U: load backbone from this ckpt (strict=False), fresh opt/EMA
+        tta=False,             # observation-only test-time adaptation (masked-loss self-supervision)
+        tta_keep_frac=0.5,     # TTA: condition on this fraction of OBSERVED traces, predict the rest
+        tta_hold="random",     # TTA held-out structure: 'random' | 'consec' (band) | 'mixed'
     )
     defaults.update(model_and_diffusion_defaults())
     parser = argparse.ArgumentParser()

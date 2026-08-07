@@ -3,7 +3,7 @@ import inspect
 
 from . import gaussian_diffusion as gd
 from .respace import SpacedDiffusion, space_timesteps
-from .unet import SuperResModel, UNetModel, EncoderUNetModel, condition_U, concat_U
+from .unet import SuperResModel, UNetModel, EncoderUNetModel, condition_U, concat_U, adapter_U
 
 NUM_CLASSES = 1000
 
@@ -63,6 +63,7 @@ def model_and_diffusion_defaults():
         use_fp16=False,
         use_new_attention_order=False,
         single_unet=False,      # False = dual condition_U (old); True = concat_U (single)
+        adapter_unet=False,     # True = concat_U backbone + spatial condition encoder (Phase 3)
         min_snr_gamma=0.0,      # 0.0 = off; >0 enables min-SNR-gamma loss weighting
     )
     res.update(diffusion_defaults())
@@ -101,6 +102,7 @@ def create_model_and_diffusion(
         use_fp16,
         use_new_attention_order,
         single_unet=False,
+        adapter_unet=False,
         min_snr_gamma=0.0,
 ):
     model = create_model(
@@ -122,6 +124,7 @@ def create_model_and_diffusion(
         use_fp16=use_fp16,
         use_new_attention_order=use_new_attention_order,
         single_unet=single_unet,
+        adapter_unet=adapter_unet,
     )
     diffusion = create_gaussian_diffusion(
         steps=diffusion_steps,
@@ -156,6 +159,7 @@ def create_model(
         use_fp16=False,
         use_new_attention_order=False,
         single_unet=False,
+        adapter_unet=False,
 ):
     if channel_mult == "":
         if data_size == 512:
@@ -175,13 +179,19 @@ def create_model(
     for res in attention_resolutions.split(","):
         attention_ds.append(data_size // int(res))
 
+    # adapter_unet: concat_U backbone + spatial condition encoder (in_channels=3).
     # single_unet: ONE UNet over concat([x_t, observed, mask]) -> in_channels=3.
     # dual (default): two UNets (condition_U), each in_channels=1.
-    model_cls = concat_U if single_unet else condition_U
+    if adapter_unet:
+        model_cls = adapter_U
+    elif single_unet:
+        model_cls = concat_U
+    else:
+        model_cls = condition_U
     return model_cls(
         gama=gama,
         data_size=data_size,
-        in_channels=(3 if single_unet else 1),
+        in_channels=(3 if (single_unet or adapter_unet) else 1),
         model_channels=num_channels,
         out_channels=(1 if not learn_sigma else 2),
         num_res_blocks=num_res_blocks,

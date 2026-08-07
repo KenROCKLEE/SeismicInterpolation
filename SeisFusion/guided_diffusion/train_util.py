@@ -42,6 +42,13 @@ class TrainLoop:
             lr_warmup_steps=0,
             use_bnb=False,
             single_unet=False,
+            cond_dropout=0.0,
+            adapter_unet=False,
+            freeze_backbone=False,
+            init_backbone="",
+            tta=False,
+            tta_keep_frac=0.5,
+            tta_hold="random",
     ):
         self.model = model
         self.diffusion = diffusion
@@ -65,6 +72,13 @@ class TrainLoop:
         self.lr_warmup_steps = lr_warmup_steps
         self.use_bnb = use_bnb
         self.single_unet = single_unet
+        self.cond_dropout = cond_dropout   # CFG: prob of nulling the condition per sample
+        self.adapter_unet = adapter_unet   # Phase 3: concat_U backbone + spatial cond encoder
+        self.freeze_backbone = freeze_backbone  # ControlNet de-risk: train encoder only
+        self.init_backbone = init_backbone      # load backbone weights (strict=False), fresh opt/ema
+        self.tta = tta                          # observation-only test-time adaptation (masked loss)
+        self.tta_keep_frac = tta_keep_frac      # TTA: condition on this fraction of OBSERVED traces
+        self.tta_hold = tta_hold                # TTA held-out structure: 'random' | 'consec' | 'mixed'
 
         self.step = 0
         self.resume_step = 0
@@ -78,6 +92,23 @@ class TrainLoop:
             use_fp16=self.use_fp16,
             fp16_scale_growth=fp16_scale_growth,
         )
+
+        # ControlNet-style de-risk: freeze the backbone, optimize the condition encoder
+        # only. fp32 required (MixedPrecisionTrainer's flattened fp16 master params can't
+        # freeze a subset). In fp32, master_params ARE the model params, so filtering by
+        # requires_grad selects the encoder, and _optimize_normal skips None (frozen) grads.
+        self._opt_params = self.mp_trainer.master_params
+        if self.freeze_backbone:
+            assert self.adapter_unet, "--freeze_backbone requires --adapter_unet"
+            assert not self.use_fp16, \
+                "--freeze_backbone needs fp32 (--use_fp16 False); fp16 subset-freeze unsupported"
+            for p in self.model.model.parameters():
+                p.requires_grad_(False)
+            for p in self.model.cond_encoder.parameters():
+                p.requires_grad_(True)
+            self._opt_params = [p for p in self.mp_trainer.master_params if p.requires_grad]
+            n_tr = sum(p.numel() for p in self._opt_params) / 1e6
+            logger.log(f"freeze_backbone: optimizing condition encoder only ({n_tr:.1f}M params)")
 
         if self.use_bnb:
             try:
@@ -94,12 +125,12 @@ class TrainLoop:
                     f"or just rerun with --use_bnb False (plain AdamW)."
                 ) from e
             self.opt = bnb.optim.AdamW8bit(
-                self.mp_trainer.master_params, lr=self.lr, weight_decay=self.weight_decay
+                self._opt_params, lr=self.lr, weight_decay=self.weight_decay
             )
             logger.log("optimizer: bitsandbytes AdamW8bit (8-bit)")
         else:
             self.opt = AdamW(
-                self.mp_trainer.master_params, lr=self.lr, weight_decay=self.weight_decay
+                self._opt_params, lr=self.lr, weight_decay=self.weight_decay
             )
         if self.resume_step:
             self._load_optimizer_state()
@@ -145,6 +176,21 @@ class TrainLoop:
                         resume_checkpoint, map_location=dist_util.dev()
                     )
                 )
+        elif self.init_backbone:
+            # adapter_U: initialize the backbone from a concat_U checkpoint (strict=False so
+            # the fresh condition encoder is allowed); resume_step stays 0 -> opt + EMA start
+            # fresh (EMA = copy of the initialized model, incl. zero-init encoder).
+            if dist.get_rank() == 0:
+                logger.log(f"init backbone from: {self.init_backbone} (strict=False; fresh encoder/opt/EMA)")
+            res = self.model.load_state_dict(
+                dist_util.load_state_dict(self.init_backbone, map_location=dist_util.dev()),
+                strict=False,
+            )
+            new_params = [k for k in res.missing_keys]
+            if dist.get_rank() == 0:
+                logger.log(f"  backbone loaded; fresh (not-in-ckpt) params={len(new_params)}, "
+                           f"unexpected={len(res.unexpected_keys)}")
+                assert not res.unexpected_keys, f"unexpected keys in init_backbone: {res.unexpected_keys[:3]}"
 
         # dist_util.sync_params(self.model.parameters())
 
@@ -224,29 +270,64 @@ class TrainLoop:
             # broadcast over time. Mixed (not replaced) and RESUMED from the
             # random-only checkpoint, so the model keeps its random skill while
             # learning contiguous gaps.
+            loss_mask = None
             batch_c = batch.clone()
             N, _, D, H, W = batch.shape
-            mask = torch.ones(N, 1, D, H, 1)
-            for n in range(N):
-                if torch.rand(1).item() < 0.3:                     # consecutive crossline slab
-                    w = int(torch.randint(4, H // 2 + 1, (1,)).item())
-                    s = int(torch.randint(0, H - w + 1, (1,)).item())
-                    mask[n, 0, :, s:s + w, 0] = 0.0
-                else:                                              # random trace dropout (10-90%)
-                    frac = torch.rand(1).item() * 0.8 + 0.1
-                    mask[n, 0, :, :, 0] = (torch.rand(D, H) > frac).float()
-            mask_batch = batch_c * mask
-            logger.logkv_mean("miss_frac", float((1.0 - mask).mean()))
+            if self.tta:
+                # Observation-only TTA. 'observed' traces = non-zero time-columns (the
+                # acquisition gap is exactly 0 in the observed-filled patches). Condition
+                # on a random subset of the OBSERVED traces and restrict the loss to the
+                # observed region -> the model learns the target domain's texture from its
+                # own acquired traces; the missing-region truth is NEVER used.
+                acq = (batch.abs().sum(dim=4, keepdim=True) > 0).float()        # (N,1,D,H,1) observed
+                keep = (torch.rand(N, 1, D, H, 1) < self.tta_keep_frac).float() * acq
+                if self.tta_hold in ("consec", "mixed"):
+                    # hold out a CONSECUTIVE crossline band (within observed) so the model
+                    # practices filling contiguous gaps, not just scattered traces. 'mixed' does
+                    # random-drop OR a band per-sample (a general model for any acquisition).
+                    for n in range(N):
+                        if self.tta_hold == "mixed" and torch.rand(1).item() < 0.5:
+                            continue                                    # keep this sample's random-drop
+                        keep[n] = acq[n].clone()
+                        w = int(torch.randint(4, H // 2 + 1, (1,)).item())
+                        s = int(torch.randint(0, H - w + 1, (1,)).item())
+                        keep[n, 0, :, s:s + w, 0] = 0.0                  # remove a band from the condition
+                mask_batch = batch_c * keep
+                loss_mask = acq.expand(N, 1, D, H, W).contiguous()
+                logger.logkv_mean("obs_frac", float(acq.mean()))
+            else:
+                mask = torch.ones(N, 1, D, H, 1)
+                for n in range(N):
+                    if torch.rand(1).item() < 0.3:                     # consecutive crossline slab
+                        w = int(torch.randint(4, H // 2 + 1, (1,)).item())
+                        s = int(torch.randint(0, H - w + 1, (1,)).item())
+                        mask[n, 0, :, s:s + w, 0] = 0.0
+                    else:                                              # random trace dropout (10-90%)
+                        frac = torch.rand(1).item() * 0.8 + 0.1
+                        mask[n, 0, :, :, 0] = (torch.rand(D, H) > frac).float()
+                mask_batch = batch_c * mask
+                logger.logkv_mean("miss_frac", float((1.0 - mask).mean()))
 
-            if self.single_unet:
-                # concat_U also needs the keep-mask as an input channel. Expand it
-                # over the time axis to (N,1,D,H,W) and route it via model_kwargs;
-                # forward_backward slices [i:i+mb] and moves it to the device, and
-                # training_losses forwards **model_kwargs into concat_U.forward.
-                cond = dict(cond)
-                cond["mask"] = mask.expand(N, 1, D, H, W).contiguous()
+                if self.single_unet or self.adapter_unet:
+                    # concat_U / adapter_U also need the keep-mask as an input channel. Expand
+                    # it over the time axis to (N,1,D,H,W) and route it via model_kwargs;
+                    # forward_backward slices [i:i+mb] and moves it to the device, and
+                    # training_losses forwards **model_kwargs into the model's forward.
+                    cond = dict(cond)
+                    cond["mask"] = mask.expand(N, 1, D, H, W).contiguous()
 
-            self.run_step(batch, mask_batch, cond)
+                # CFG condition-dropout: with prob cond_dropout, NULL a sample's condition
+                # (observed traces -> 0) AND its keep-mask channel -> 0 ("nothing known"),
+                # so the model learns an unconditional mode usable at inference via cfg_scale.
+                if self.cond_dropout > 0.0:
+                    drop = torch.rand(N) < self.cond_dropout
+                    if drop.any():
+                        mask_batch[drop] = 0.0
+                        if self.single_unet or self.adapter_unet:
+                            cond["mask"][drop] = 0.0
+                    logger.logkv_mean("cond_drop_frac", float(drop.float().mean()))
+
+            self.run_step(batch, mask_batch, cond, loss_mask)
             if self.step % self.log_interval == 0:
                 logger.dumpkvs()
             if self.step % self.save_interval == 0:
@@ -263,15 +344,15 @@ class TrainLoop:
         if not self._stop_requested and (self.step - 1) % self.save_interval != 0:
             self.save()
 
-    def run_step(self, batch, mask_batch, cond):
-        self.forward_backward(batch, mask_batch, cond)
+    def run_step(self, batch, mask_batch, cond, loss_mask=None):
+        self.forward_backward(batch, mask_batch, cond, loss_mask)
         took_step = self.mp_trainer.optimize(self.opt)
         if took_step:
             self._update_ema()
         self._anneal_lr()
         self.log_step()
 
-    def forward_backward(self, batch, mask_batch, cond):
+    def forward_backward(self, batch, mask_batch, cond, loss_mask=None):
         self.mp_trainer.zero_grad()
         for i in range(0, batch.shape[0], self.microbatch):
             micro = batch[i: i + self.microbatch].to(dist_util.dev())
@@ -280,6 +361,8 @@ class TrainLoop:
                 k: v[i: i + self.microbatch].to(dist_util.dev())
                 for k, v in cond.items()
             }
+            micro_loss_mask = (loss_mask[i: i + self.microbatch].to(dist_util.dev())
+                               if loss_mask is not None else None)
             last_batch = (i + self.microbatch) >= batch.shape[0]
             t, weights = self.schedule_sampler.sample(micro.shape[0], dist_util.dev())
 
@@ -290,6 +373,7 @@ class TrainLoop:
                 t,
                 condition=micro_mask,  # 传入condition
                 model_kwargs=micro_cond,
+                loss_mask=micro_loss_mask,
             )
 
             if last_batch or not self.use_ddp:

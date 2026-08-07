@@ -25,13 +25,13 @@ Run (inside seisfusion env):
 """
 import os
 import glob
+import json
 import argparse
 import numpy as np
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
 TEST = os.path.join(ROOT, "datasets3d", "iso", "test")
-EVAL = os.path.join(ROOT, "eval")
 
 PD, PH, PW = 16, 32, 128          # (inline, crossline, time) — must match patches
 
@@ -52,9 +52,9 @@ def random_mask(missing_frac, rng):
     return m
 
 
-def build(pattern, gt_files):
-    gt_dir = os.path.join(EVAL, pattern, "gt")
-    mask_dir = os.path.join(EVAL, pattern, "mask")
+def build(pattern, gt_files, eval_root):
+    gt_dir = os.path.join(eval_root, pattern, "gt")
+    mask_dir = os.path.join(eval_root, pattern, "mask")
     os.makedirs(gt_dir, exist_ok=True)
     os.makedirs(mask_dir, exist_ok=True)
 
@@ -83,17 +83,35 @@ def build(pattern, gt_files):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--num", type=int, default=24, help="test patches per pattern")
+    ap.add_argument("--num", type=int, default=24, help="test patches per pattern (ignored if --manifest)")
+    ap.add_argument("--manifest", default=None,
+                    help="JSON from select_patches.py; use exactly its patches (paired dev set)")
+    ap.add_argument("--out_root", default="eval",
+                    help="output root under repo (default 'eval'; use 'eval6' for the 6-patch dev set)")
+    ap.add_argument("--test_dir", default=TEST,
+                    help="source full-patch test dir (default F3 iso/test; "
+                         "use datasets3d/c3_iso/test for SEG C3)")
     ap.add_argument("--patterns", nargs="+",
                     default=["consec_w8", "random_50", "random_80"])
     args = ap.parse_args()
 
-    gt_files = sorted(glob.glob(os.path.join(TEST, "*.npy")))[:args.num]
-    if not gt_files:
-        raise FileNotFoundError(f"no test patches in {TEST}")
-    print(f"using {len(gt_files)} test patches (of {len(glob.glob(os.path.join(TEST, '*.npy')))})")
+    eval_root = os.path.join(ROOT, args.out_root)
+    if args.manifest:
+        man = json.load(open(args.manifest))
+        names = [p["name"] for p in man["patches"]]
+        gt_files = [os.path.join(args.test_dir, n + ".npy") for n in names]
+        missing = [f for f in gt_files if not os.path.exists(f)]
+        if missing:
+            raise FileNotFoundError(f"manifest patch(es) not in test set: {missing[:3]}")
+        print(f"using {len(gt_files)} patches from manifest {args.manifest} -> {eval_root}")
+    else:
+        gt_files = sorted(glob.glob(os.path.join(args.test_dir, "*.npy")))[:args.num]
+        if not gt_files:
+            raise FileNotFoundError(f"no test patches in {args.test_dir}")
+        print(f"using {len(gt_files)} test patches (of "
+              f"{len(glob.glob(os.path.join(args.test_dir, '*.npy')))}) -> {eval_root}")
     for p in args.patterns:
-        build(p, gt_files)
+        build(p, gt_files, eval_root)
     print("set --max_len in the conf to <= patches per pattern")
 
 

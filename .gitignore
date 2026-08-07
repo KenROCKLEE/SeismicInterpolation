@@ -1,42 +1,49 @@
 # ============================================================================
-# .gitignore — Seismic_Interpolation (SeisFusion reproduction on F3)
-#
-# Goal: commit all CODE / configs / docs / presentation figures (so the repo is
-# scannable and the deck renders), but EXCLUDE the huge binaries — raw seismic,
-# numpy cubes/patches, and model checkpoints (SeisFusion/mod3 alone is ~99 GB and
-# would blow past GitHub's 100 MB/file limit).
+# .gitignore — CODE-ONLY repo.
+# Commit the code that makes the pipeline work (data_prep/*.py, SeisFusion/**/*.py
+# + configs, README). Everything else — raw/generated data, model checkpoints,
+# evaluation outputs, the paper, and the slide decks — is large and regenerable
+# (or a deliverable) and is deliberately excluded.
 # ============================================================================
 
-# --- raw seismic data (hundreds of MB – GB) ---------------------------------
+# --- raw seismic + numpy data (all regenerable from the source SEG-Y) -------
 *.sgy
 *.segy
 *.tif
 *.tiff
-
-# --- numpy arrays: the cube, patches, masks, eval sets, recon outputs --------
-# (nothing we need to version is a .npy — they're all regenerable data)
 *.npy
 *.npz
-f3_cube.npy
+datasets3d/
+masks/
+eval/
+eval6/
+c3eval/
+c3eval6/
+*_meta.json
+c3_cubes_meta.json
 
-# --- model checkpoints (huge) -----------------------------------------------
+# --- model checkpoints + reconstruction outputs (huge) ----------------------
 *.pt
 *.pth
 *.ckpt
 *.safetensors
-SeisFusion/mod3/          # trained EMA/model checkpoints (~99 GB)
-ckpt_*/                   # fallback checkpoint snapshots (ckpt_165k, ...)
+SeisFusion/mod3/
+SeisFusion/log/
+mod3/
+ckpt_*/
 
-# --- generated data / eval artifacts ----------------------------------------
-# The patches / masks / eval sets / recon outputs are all *.npy (excluded above),
-# so their folders (datasets3d/, masks/, eval/, SeisFusion/log/) collapse to just
-# the tiny JSON metadata, which we KEEP (iso_meta.json, eval big-cube meta.json).
-SeisFusion/confs/_*.yml   # auto-generated temp configs (_bigcube.yml, _tmp_viz.yml)
+# --- evaluation artifacts / result CSVs / rendered figures ------------------
+eval_results/
+eval_viz/
 
-# --- rendered presentation (regenerate from the .md decks via Marp) ----------
-presentation/*.pdf
-# NOTE: presentation/figs/ and figs_builtin/ (PNGs) are KEPT on purpose so the
-# decks render and the diagrams are visible. eval_viz/*.png are also kept.
+# --- papers, reports, slide decks, PDFs (deliverables, not code) ------------
+paper/
+presentation/
+*.pdf
+*.docx
+
+# --- auto-generated temp configs --------------------------------------------
+SeisFusion/confs/_*.yml
 
 # --- python -----------------------------------------------------------------
 __pycache__/
@@ -45,7 +52,7 @@ __pycache__/
 .ipynb_checkpoints/
 .pytest_cache/
 
-# --- environments (conda env 'seisfusion' lives outside the repo) -----------
+# --- environments -----------------------------------------------------------
 .venv/
 venv/
 env/
@@ -58,9 +65,11 @@ env/
 .DS_Store
 Thumbs.db
 
-# --- misc logs --------------------------------------------------------------
+# --- logs / local project notes ---------------------------------------------
 *.log
+*.csv
+mod3_*
 progress.csv
-
 CLAUDE.md
 ROADMAP.md
+GO_NO_GO.md

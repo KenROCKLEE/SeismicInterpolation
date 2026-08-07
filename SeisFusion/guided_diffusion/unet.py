@@ -481,6 +481,11 @@ class UNetModel(nn.Module):
         self.input_blocks = nn.ModuleList(
             [TimestepEmbedSequential(conv_nd(dims, in_channels, ch, 3, padding=1))]
         )
+        # adapter_U spatial side-features: inject after the stem (idx 0) and after every
+        # downsample block. Record the block indices + their channel counts so a condition
+        # encoder can produce channel/resolution-matched features. (Empty use = no-op.)
+        self._side_inject_idx = [0]
+        self._side_inject_chans = [ch]
         self._feature_size = ch
         input_block_chans = [ch]
         ds = 1
@@ -535,6 +540,9 @@ class UNetModel(nn.Module):
                 input_block_chans.append(ch)
                 ds *= 2
                 self._feature_size += ch
+                # record this downsample block as a side-feature injection point
+                self._side_inject_idx.append(len(self.input_blocks) - 1)
+                self._side_inject_chans.append(ch)
 
         self.middle_block = TimestepEmbedSequential(
             ResBlock(
@@ -631,13 +639,16 @@ class UNetModel(nn.Module):
         self.middle_block.apply(convert_module_to_f32)
         self.output_blocks.apply(convert_module_to_f32)
 
-    def forward(self, x, timesteps, y=None):
+    def forward(self, x, timesteps, y=None, side_features=None):
         """
         Apply the model to an input batch.
 
         :param x: an [N x C x ...] Tensor of inputs.
         :param timesteps: a 1-D batch of timesteps.
         :param y: an [N] Tensor of labels, if class-conditional.
+        :param side_features: optional list of adapter_U spatial features, one per
+            entry in self._side_inject_idx, added to the encoder features at those
+            blocks. None -> identical to the plain backbone.
         :return: an [N x C x ...] Tensor of outputs.
         """
         assert (y is not None) == (
@@ -652,8 +663,12 @@ class UNetModel(nn.Module):
             emb = emb + self.label_emb(y)
 
         h = x.type(self.dtype)
-        for module in self.input_blocks:
+        si = 0
+        for i, module in enumerate(self.input_blocks):
             h = module(h, emb)
+            if side_features is not None and i in self._side_inject_idx:
+                h = h + side_features[si].type(h.dtype)
+                si += 1
             hs.append(h)
         h = self.middle_block(h, emb)
         for module in self.output_blocks:
@@ -1045,3 +1060,76 @@ class concat_U(nn.Module):
 
     def forward(self, x, t, condition, mask):
         return self.model(th.cat([x, condition, mask], dim=1), t)
+
+
+class SpatialCondEncoder(nn.Module):
+    """adapter_U condition branch: a small 3D conv pyramid over [observed, mask] that
+    emits channel/resolution-matched spatial features for each UNet injection point.
+    Downsamples (1,2,2) (keeps inline D=16, halves crossline H and time W) to match the
+    backbone. Each output passes through a zero-init 1x1x1 conv so the adapter starts as
+    a no-op (a frozen backbone is bit-unchanged at init)."""
+
+    def __init__(self, in_ch, inject_chans, dims=3):
+        super().__init__()
+        self.blocks = nn.ModuleList()
+        self.zero_convs = nn.ModuleList()
+        prev = in_ch
+        for k, c in enumerate(inject_chans):
+            stride = 1 if k == 0 else (1, 2, 2)   # level 0 full-res; then halve H,W
+            self.blocks.append(nn.Sequential(
+                conv_nd(dims, prev, c, 3, stride=stride, padding=1), nn.SiLU(),
+                conv_nd(dims, c, c, 3, padding=1), nn.SiLU(),
+            ))
+            self.zero_convs.append(zero_module(conv_nd(dims, c, c, 1)))
+            prev = c
+
+    def forward(self, cond):
+        feats, h = [], cond
+        for blk, zc in zip(self.blocks, self.zero_convs):
+            h = blk(h)
+            feats.append(zc(h))
+        return feats
+
+
+class adapter_U(nn.Module):
+    """Single-U-Net backbone (same as concat_U -> loads the trained single-128 weights)
+    PLUS a dedicated SpatialCondEncoder whose per-resolution features are injected into
+    the backbone encoder (T2I-Adapter style). This is the dual-branch analog inside one
+    U-Net: a spatial condition encoder, not just channel concatenation.
+
+    ControlNet-style de-risk: freeze `self.model`, train `self.cond_encoder` only. The
+    zero-init adapter means the frozen backbone is unchanged at init, so any gain is
+    attributable to the adapter.
+    """
+
+    def __init__(self, gama, data_size, in_channels, model_channels, out_channels,
+                 num_res_blocks, attention_resolutions, dropout=0, channel_mult=(1, 2, 4, 8),
+                 conv_resample=True, dims=3, num_classes=None, use_checkpoint=False,
+                 use_fp16=False, num_heads=1, num_head_channels=-1, num_heads_upsample=-1,
+                 use_scale_shift_norm=False, resblock_updown=False, use_new_attention_order=False):
+        super().__init__()
+        self.gama = gama  # signature parity; unused
+        self.model = UNetModel(
+            data_size, in_channels, model_channels, out_channels, num_res_blocks,
+            attention_resolutions, dropout, channel_mult, conv_resample, dims, num_classes,
+            use_checkpoint, use_fp16, num_heads, num_head_channels, num_heads_upsample,
+            use_scale_shift_norm, resblock_updown, use_new_attention_order,
+        )
+        # condition branch reads [observed, mask] (2 ch) -> features matching the backbone
+        self.cond_encoder = SpatialCondEncoder(2, self.model._side_inject_chans, dims=dims)
+
+    def convert_to_fp16(self):
+        self.model.convert_to_fp16()
+        self.cond_encoder.apply(convert_module_to_f16)
+
+    def convert_to_fp32(self):
+        self.model.convert_to_fp32()
+        self.cond_encoder.apply(convert_module_to_f32)
+
+    def forward(self, x, t, condition, mask):
+        # cast the condition to the backbone dtype so the encoder (fp16 after
+        # convert_to_fp16) doesn't hit a float/half mismatch; the backbone casts its
+        # own concat input internally. Feature dtype is re-cast at injection.
+        cond_in = th.cat([condition, mask], dim=1).type(self.model.dtype)
+        feats = self.cond_encoder(cond_in)
+        return self.model(th.cat([x, condition, mask], dim=1), t, side_features=feats)

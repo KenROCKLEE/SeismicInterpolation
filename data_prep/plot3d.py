@@ -20,8 +20,8 @@ from skimage.metrics import structural_similarity as ssim_fn
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
-META = json.load(open(os.path.join(ROOT, "datasets3d", "iso_meta.json")))
-TEST = os.path.join(ROOT, "datasets3d", "iso", "test")
+DEFAULT_META = os.path.join(ROOT, "datasets3d", "iso_meta.json")
+DEFAULT_TEST = os.path.join(ROOT, "datasets3d", "iso", "test")
 LOG = os.path.join(ROOT, "SeisFusion", "log")
 OUT = os.path.join(ROOT, "eval_viz")
 
@@ -68,14 +68,21 @@ def main():
     ap.add_argument("--clip", type=float, default=98.0,
                     help="percentile of |amp| for colormap saturation (seismic 'clip'); 100=use max")
     ap.add_argument("--suffix", default="", help="appended to filename, e.g. DDPM / DDIM / DDIMU3")
+    ap.add_argument("--eval_root", default="eval",
+                    help="root holding <pattern>/gt,mask (use 'eval6' for the dev set)")
+    ap.add_argument("--meta", default=DEFAULT_META,
+                    help="patch meta json for de-norm scale (default F3; c3_iso_meta.json for SEG C3)")
+    ap.add_argument("--test_dir", default=DEFAULT_TEST,
+                    help="full-GT patches dir (default F3 iso/test; c3_iso/test for SEG C3)")
     args = ap.parse_args()
+    meta = json.load(open(args.meta))
     name = args.patch + ".npy"
-    scale = META[args.patch]["scale"]
+    scale = meta[args.patch]["scale"]
 
-    full = np.load(os.path.join(TEST, name)) * scale
-    obs = np.load(os.path.join(ROOT, "eval", args.pattern, "gt", name)) * scale
+    full = np.load(os.path.join(args.test_dir, name)) * scale
+    obs = np.load(os.path.join(ROOT, args.eval_root, args.pattern, "gt", name)) * scale
     rec = np.load(os.path.join(LOG, name)) * scale
-    mask = np.load(os.path.join(ROOT, "eval", args.pattern, "mask", name))
+    mask = np.load(os.path.join(ROOT, args.eval_root, args.pattern, "mask", name))
     res = full - rec
 
     # --- metrics on the MISSING region (mask==0), matching eval_metrics.py ---
@@ -84,6 +91,7 @@ def main():
     mae = float(np.mean(np.abs(d)))
     rmse = float(np.sqrt(np.mean(d ** 2)))
     snr = 10.0 * np.log10(float(np.sum(full[miss] ** 2)) / (float(np.sum(d ** 2)) + 1e-12))
+    snr_full = 10.0 * np.log10(float(np.sum(full ** 2)) / (float(np.sum(res ** 2)) + 1e-12))  # all voxels
     drange = float(full.max() - full.min())
     ss = float(ssim_fn(full, rec, data_range=drange))      # full-volume SSIM (as in eval_metrics)
     misspct = 100.0 * float(miss.mean())
@@ -97,7 +105,7 @@ def main():
     norm = Normalize(-A, A)
     panels = [("Ground truth", full),
               (f"Input ({misspct:.0f}% missing)", obs),
-              (f"Reconstruction\nSNR {snr:.2f} dB    SSIM {ss:.3f}", rec),
+              (f"Reconstruction\nSNR_full {snr_full:.1f} / SNR_miss {snr:.1f} dB   SSIM {ss:.3f}", rec),
               (f"Residual (GT-recon)\nrel.RMSE {rel_rmse:.1f}%    rel.MAE {rel_mae:.1f}%", res)]
 
     fig = plt.figure(figsize=(20, 7.5))
@@ -106,16 +114,17 @@ def main():
         plot_cube(ax, vol, norm)
         ax.set_title(title, fontsize=10)
     tag = f"   [{args.suffix}]" if args.suffix else ""
-    fig.suptitle(f"{args.pattern}   {args.patch}{tag}   |   SNR {snr:.2f} dB    SSIM {ss:.3f}    "
-                 f"rel.RMSE {rel_rmse:.1f}%    rel.MAE {rel_mae:.1f}%    (error on missing region)",
-                 fontsize=13)
+    fig.suptitle(f"{args.pattern}   {args.patch}{tag}   |   SNR_full {snr_full:.2f} dB   "
+                 f"SNR_miss {snr:.2f} dB   SSIM {ss:.3f}   rel.RMSE {rel_rmse:.1f}%   rel.MAE {rel_mae:.1f}%   "
+                 f"(SNR_full over all voxels; SNR_miss / rel-err on missing region)",
+                 fontsize=11)
     os.makedirs(OUT, exist_ok=True)
     sfx = f"_{args.suffix}" if args.suffix else ""
     p = os.path.join(OUT, f"{args.pattern}_{args.patch}{sfx}.png")
     plt.tight_layout()
     plt.savefig(p, dpi=110)
     print("saved", p)
-    print(f"METRICS snr={snr:.3f} ssim={ss:.4f} rel_rmse={rel_rmse:.2f} rel_mae={rel_mae:.2f} miss={misspct:.1f}")
+    print(f"METRICS snr={snr:.3f} ssim={ss:.4f} rel_rmse={rel_rmse:.2f} rel_mae={rel_mae:.2f} snr_full={snr_full:.3f} miss={misspct:.1f}")
 
 
 if __name__ == "__main__":

@@ -745,7 +745,8 @@ class GaussianDiffusion:
         output = th.where((t == 0), decoder_nll, kl)
         return {"output": output, "pred_xstart": out["pred_xstart"]}
 
-    def training_losses(self, model, x_start, t, condition, model_kwargs=None, noise=None):
+    def training_losses(self, model, x_start, t, condition, model_kwargs=None, noise=None,
+                        loss_mask=None):
         """
         Compute training losses for a single timestep.
 
@@ -811,6 +812,14 @@ class GaussianDiffusion:
                 ModelMeanType.EPSILON: noise,
             }[self.model_mean_type]
             assert model_output.shape == target.shape == x_start.shape
+            # Observation-only TTA restricts the loss to loss_mask==1 (the observed
+            # region) so a gap-zeroed x_start never trains the model toward zeros.
+            # loss_mask None -> mean_flat over all voxels (bit-identical original path).
+            def _mf(v):
+                if loss_mask is None:
+                    return mean_flat(v)
+                dims = list(range(1, v.ndim))
+                return (v * loss_mask).sum(dim=dims) / loss_mask.sum(dim=dims).clamp(min=1.0)
             if getattr(self, "min_snr_gamma", 0.0) and self.min_snr_gamma > 0:
                 # min-SNR-gamma weighting (Hang et al. 2023) on the epsilon-MSE
                 # term ONLY. Do NOT touch terms["vb"] or the KL branches.
@@ -821,10 +830,10 @@ class GaussianDiffusion:
                 alpha_bar = _extract_into_tensor(self.alphas_cumprod, t, x_start.shape)
                 snr = alpha_bar / (1.0 - alpha_bar)
                 w = th.clamp(snr, max=self.min_snr_gamma) / snr
-                terms["mse_raw"] = mean_flat((target - model_output) ** 2)
-                terms["mse"] = mean_flat(w * (target - model_output) ** 2)
+                terms["mse_raw"] = _mf((target - model_output) ** 2)
+                terms["mse"] = _mf(w * (target - model_output) ** 2)
             else:
-                terms["mse"] = mean_flat((target - model_output) ** 2)
+                terms["mse"] = _mf((target - model_output) ** 2)
             if "vb" in terms:
                 terms["loss"] = terms["mse"] + terms["vb"]
             else:

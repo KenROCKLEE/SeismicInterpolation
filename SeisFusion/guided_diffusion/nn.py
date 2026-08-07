@@ -157,13 +157,20 @@ class CheckpointFunction(th.autograd.Function):
             # Tensors.
             shallow_copies = [x.view_as(x) for x in ctx.input_tensors]
             output_tensors = ctx.run_function(*shallow_copies)
-        input_grads = th.autograd.grad(
+        # Only differentiate w.r.t. params that require grad. A frozen backbone
+        # (adapter_U ControlNet de-risk) has requires_grad=False params, which
+        # autograd.grad rejects ("does not require grad"); skip them and fill None.
+        trainable_params = [p for p in ctx.input_params if p.requires_grad]
+        grads = th.autograd.grad(
             output_tensors,
-            ctx.input_tensors + ctx.input_params,
+            ctx.input_tensors + trainable_params,
             output_grads,
             allow_unused=True,
         )
+        tensor_grads = list(grads[: len(ctx.input_tensors)])
+        it = iter(grads[len(ctx.input_tensors):])
+        param_grads = [next(it) if p.requires_grad else None for p in ctx.input_params]
         del ctx.input_tensors
         del ctx.input_params
         del output_tensors
-        return (None, None) + input_grads
+        return (None, None) + tuple(tensor_grads) + tuple(param_grads)

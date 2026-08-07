@@ -4,7 +4,7 @@ import inspect
 
 from . import gaussian_diffusion as gd
 from .respace import SpacedDiffusion, space_timesteps
-from .unet import SuperResModel, UNetModel, EncoderUNetModel,condition_U, concat_U
+from .unet import SuperResModel, UNetModel, EncoderUNetModel,condition_U, concat_U, adapter_U
 
 NUM_CLASSES = 1000
 
@@ -182,11 +182,17 @@ def create_model(
     # NoneDict returns None when the key is absent -> defaults to the dual model,
     # so existing configs are unaffected.
     single_unet = bool(conf.single_unet) if conf is not None else False
-    model_cls = concat_U if single_unet else condition_U
+    adapter_unet = bool(conf.adapter_unet) if conf is not None else False
+    if adapter_unet:
+        model_cls = adapter_U
+    elif single_unet:
+        model_cls = concat_U
+    else:
+        model_cls = condition_U
     return model_cls(
         gama=gama,
         data_size=data_size,
-        in_channels=(3 if single_unet else 1),
+        in_channels=(3 if (single_unet or adapter_unet) else 1),
         model_channels=num_channels,
         out_channels=(1 if not learn_sigma else 2),
         num_res_blocks=num_res_blocks,

@@ -41,6 +41,16 @@ def main(conf: conf_mgt.Default_Conf):
 
     print("Start", conf['name'])
 
+    # Reproducibility: seed all RNGs when conf['seed'] is set. Default (unset / null) -> unseeded,
+    # preserving the original run-to-run behavior. Enables paired variant comparisons.
+    _seed = conf.get('seed', None)
+    if _seed is not None:
+        _seed = int(_seed)
+        np.random.seed(_seed)
+        th.manual_seed(_seed)
+        th.cuda.manual_seed_all(_seed)
+        print(f"[seed] all RNGs seeded with {_seed}")
+
     device = dist_util.dev(conf.get('device'))
 
 
@@ -85,9 +95,10 @@ def main(conf: conf_mgt.Default_Conf):
 
     def model_fn(x, t, condition, y=None, gt=None, gt_keep_mask=None, **kwargs):
         assert y is not None
-        if conf.single_unet:
-            # concat_U: condition is the observed traces (gt*keep, already masked in
-            # the eval set); route the keep-mask in as the 3rd input channel.
+        if conf.single_unet or conf.adapter_unet:
+            # concat_U / adapter_U: condition is the observed traces (gt*keep, already
+            # masked in the eval set); route the keep-mask in as the mask channel. adapter_U
+            # also feeds [condition, mask] to its spatial encoder (same forward signature).
             return model(x, t, condition, mask=gt_keep_mask,
                          y=(y if conf.class_cond else None), gt=gt)
         return model(x, t,condition,  y if conf.class_cond else None, gt=gt)
@@ -127,9 +138,14 @@ def main(conf: conf_mgt.Default_Conf):
             )
             model_kwargs["y"] = classes
 
-        sample_fn = (
-            diffusion.p_sample_loop if not conf.use_ddim else diffusion.ddim_sample_loop
-        )
+        if conf.get('sampler', '') == 'dpmpp':
+            sample_fn = diffusion.dpmpp_sample_loop
+        elif conf.get('sampler', '') == 'plms':
+            sample_fn = diffusion.plms_sample_loop
+        elif conf.use_ddim:
+            sample_fn = diffusion.ddim_sample_loop
+        else:
+            sample_fn = diffusion.p_sample_loop
 
 
         result = sample_fn(
